@@ -26,6 +26,15 @@
  * so no other session's request can ever receive them.
  */
 import { createHash, randomBytes } from "node:crypto"
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  constants as zlibConstants,
+  deflateSync,
+  gunzipSync,
+  gzipSync,
+  inflateSync,
+} from "node:zlib"
 import type { MediaModality } from "./capabilities.ts"
 
 export interface StashedMedia {
@@ -310,4 +319,67 @@ function partsForText(
   const modality = modalityOfStashed(media)
   if (modality === null || !allowed.has(modality)) return []
   return mediaPartsFor(media)
+}
+
+/**
+ * Decode a JSON request body that may have been compressed by OpenCode's
+ * outbound HTTP client (e.g. `Content-Encoding: gzip` on large chat payloads).
+ * Returns `undefined` if the encoding is unrecognized or the payload is not
+ * valid JSON.
+ */
+export function decodeJsonBody(bytes: Uint8Array, contentEncoding: string | null | undefined): unknown {
+  const encoding = (contentEncoding ?? "").trim().toLowerCase()
+  let plain: Uint8Array
+  try {
+    if (encoding === "" || encoding === "identity") {
+      plain = bytes
+    } else if (encoding === "gzip" || encoding === "x-gzip") {
+      plain = gunzipSync(bytes)
+    } else if (encoding === "deflate") {
+      plain = inflateSync(bytes)
+    } else if (encoding === "br") {
+      plain = brotliDecompressSync(bytes)
+    } else {
+      return undefined
+    }
+    return JSON.parse(new TextDecoder().decode(plain))
+  } catch {
+    return undefined
+  }
+}
+
+export interface EncodedJsonBody {
+  readonly bytes: Uint8Array<ArrayBuffer>
+  readonly contentEncoding: string | undefined
+}
+
+function toArrayBufferView(buf: Buffer): Uint8Array<ArrayBuffer> {
+  const copy = new Uint8Array(new ArrayBuffer(buf.byteLength))
+  copy.set(buf)
+  return copy
+}
+
+/**
+ * Re-serialize an injected JSON body while preserving the incoming request's
+ * compression contract (fast level-1 compression) so long text histories do
+ * not lose compression and trigger upstream 413 Payload Too Large limits.
+ */
+export function encodeJsonBody(body: unknown, contentEncoding: string | null | undefined): EncodedJsonBody {
+  const encoding = (contentEncoding ?? "").trim().toLowerCase()
+  const plain = Buffer.from(JSON.stringify(body), "utf8")
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return { bytes: toArrayBufferView(gzipSync(plain, { level: 1 })), contentEncoding: encoding }
+  }
+  if (encoding === "deflate") {
+    return { bytes: toArrayBufferView(deflateSync(plain, { level: 1 })), contentEncoding: "deflate" }
+  }
+  if (encoding === "br") {
+    return {
+      bytes: toArrayBufferView(
+        brotliCompressSync(plain, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 1 } }),
+      ),
+      contentEncoding: "br",
+    }
+  }
+  return { bytes: toArrayBufferView(plain), contentEncoding: undefined }
 }

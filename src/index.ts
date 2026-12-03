@@ -18,7 +18,7 @@ import { Plugin } from "@opencode/plugin/effect"
 import { CapabilityCache } from "./capability-cache.ts"
 import { createEffectRead } from "./executor.ts"
 import { describeReadTool, mediaGuidanceFor, MEDIA_GUIDANCE_MARK } from "./describe.ts"
-import { injectMediaIntoChatBody, isChatShapedPackage, MediaStash } from "./injection.ts"
+import { decodeJsonBody, encodeJsonBody, injectMediaIntoChatBody, isChatShapedPackage, MediaStash } from "./injection.ts"
 import { resolveOptions } from "./options.ts"
 import { TransportRefusals, sanitizeRefusedMedia } from "./transport-refusals.ts"
 import { type MediaCapabilities, type MediaModality, type ModelInfoLike, type ModelRefLike } from "./capabilities.ts"
@@ -223,12 +223,23 @@ export default Plugin.define({
             if (caps.video === true) allowed.add("video")
             if (allowed.size === 0) return
 
-            const bodyOutcome = yield* Effect.result(
-              Effect.tryPromise(() => request.clone().json() as Promise<unknown>),
+            const incomingEncoding = request.headers.get("content-encoding")
+            const rawOutcome = yield* Effect.result(
+              Effect.tryPromise(() => request.clone().arrayBuffer()),
             )
-            if (Result.isFailure(bodyOutcome)) return
-            const body = bodyOutcome.success
-            if (body === null || typeof body !== "object") return
+            if (Result.isFailure(rawOutcome)) {
+              yield* Effect.logWarning(
+                `[oc-media] skipped raw-body injection: failed to read request body (content-encoding=${incomingEncoding ?? "none"})`,
+              ).pipe(Effect.ignore)
+              return
+            }
+            const body = decodeJsonBody(new Uint8Array(rawOutcome.success), incomingEncoding)
+            if (body === null || typeof body !== "object") {
+              yield* Effect.logWarning(
+                `[oc-media] skipped raw-body injection: unable to decode JSON request body (content-encoding=${incomingEncoding ?? "none"})`,
+              ).pipe(Effect.ignore)
+              return
+            }
             const injected = injectMediaIntoChatBody(
               body as { messages?: unknown },
               mediaStash,
@@ -238,9 +249,12 @@ export default Plugin.define({
             )
             if (injected === 0) return
 
+            const encoded = encodeJsonBody(body, incomingEncoding)
             const headers = new Headers(request.headers)
             headers.delete("content-length")
-            event.request = new Request(request, { method: request.method, headers, body: JSON.stringify(body) })
+            if (encoded.contentEncoding === undefined) headers.delete("content-encoding")
+            else headers.set("content-encoding", encoded.contentEncoding)
+            event.request = new Request(request, { method: request.method, headers, body: encoded.bytes })
           }),
         )
         .pipe(Effect.ignore({ message: "[oc-media] http.request hook registration failed" }))

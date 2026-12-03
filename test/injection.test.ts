@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib"
 import {
   audioFormatOf,
+  decodeJsonBody,
+  encodeJsonBody,
   humanSize,
   injectMediaIntoChatBody,
   isChatShapedPackage,
@@ -368,5 +371,54 @@ describe("injectMediaIntoChatBody", () => {
     expect(injectMediaIntoChatBody({}, stash, "ses_a", ALL, 8)).toBe(0)
     expect(injectMediaIntoChatBody({ messages: "nope" }, stash, "ses_a", ALL, 8)).toBe(0)
     expect(injectMediaIntoChatBody({ messages: [] }, stash, "ses_a", ALL, 8)).toBe(0)
+  })
+})
+
+describe("decodeJsonBody", () => {
+  const payload = { messages: [{ role: "tool", content: "ok" }] }
+  const plain = Buffer.from(JSON.stringify(payload), "utf8")
+
+  test("decodes uncompressed JSON bodies", () => {
+    expect(decodeJsonBody(plain, null)).toEqual(payload)
+    expect(decodeJsonBody(plain, "")).toEqual(payload)
+    expect(decodeJsonBody(plain, "identity")).toEqual(payload)
+  })
+
+  test("decodes gzip, deflate, and brotli compressed JSON bodies", () => {
+    expect(decodeJsonBody(gzipSync(plain), "gzip")).toEqual(payload)
+    expect(decodeJsonBody(gzipSync(plain), "GZIP")).toEqual(payload)
+    expect(decodeJsonBody(deflateSync(plain), "deflate")).toEqual(payload)
+    expect(decodeJsonBody(brotliCompressSync(plain), "br")).toEqual(payload)
+  })
+
+  test("returns undefined on unknown encodings or corrupt payloads", () => {
+    expect(decodeJsonBody(plain, "zstd")).toBeUndefined()
+    expect(decodeJsonBody(Buffer.from("not-gzip"), "gzip")).toBeUndefined()
+    expect(decodeJsonBody(Buffer.from("{bad"), null)).toBeUndefined()
+  })
+})
+
+describe("encodeJsonBody", () => {
+  const payload = {
+    messages: [
+      { role: "user", content: "long conversation context ".repeat(200) },
+      { role: "tool", content: [{ type: "text", text: "ok" }] },
+    ],
+  }
+
+  test("preserves uncompressed JSON when no content-encoding was set", () => {
+    const encoded = encodeJsonBody(payload, null)
+    expect(encoded.contentEncoding).toBeUndefined()
+    expect(decodeJsonBody(encoded.bytes, encoded.contentEncoding)).toEqual(payload)
+  })
+
+  test("round-trips gzip, deflate, and brotli while compressing the payload", () => {
+    const plainBytes = Buffer.byteLength(JSON.stringify(payload), "utf8")
+    for (const encoding of ["gzip", "x-gzip", "deflate", "br"] as const) {
+      const encoded = encodeJsonBody(payload, encoding)
+      expect(encoded.contentEncoding).toBe(encoding)
+      expect(encoded.bytes.byteLength).toBeLessThan(plainBytes)
+      expect(decodeJsonBody(encoded.bytes, encoded.contentEncoding)).toEqual(payload)
+    }
   })
 })
