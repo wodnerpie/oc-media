@@ -153,7 +153,13 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
       } else {
         media = yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime))
       }
-      if (!inject) return media
+      if (!inject) {
+        return {
+          output: media.output,
+          content: media.content,
+          metadata: media.metadata,
+        }
+      }
 
       // Raw-body delivery: the tool result carries a plain-text note (which
       // lowers cleanly on every route) and the bytes go into the stash; the
@@ -167,7 +173,7 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
         mime: delivered,
         name: raw,
         sizeBytes: media.sizeBytes,
-        base64: media.output.content,
+        base64: media.base64,
         sessionId: context.sessionID,
         token: newAttachmentToken(),
       }

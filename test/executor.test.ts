@@ -74,7 +74,12 @@ describe("createEffectRead", () => {
     const result = await outcomeOf(read({ path: "song.mp3" }, ctx, native))
     expect(result.ok).toBe(true)
     expect(calls).toHaveLength(0)
-    const content = (result as { ok: true; value: { content: unknown[] } }).value.content
+    const value = (result as { ok: true; value: { output: Record<string, unknown>; content: unknown[] } }).value
+    expect(value.output.type).toBe("media")
+    expect(value.output.mime).toBe("audio/mpeg")
+    expect(value.output.name).toBe("song.mp3")
+    expect("content" in value.output).toBe(false)
+    const content = value.content
     expect((content[1] as { type: string }).type).toBe("file")
     expect((content[1] as { uri: string }).uri.startsWith("data:audio/mpeg;base64,")).toBe(true)
   })
@@ -203,7 +208,10 @@ describe("createEffectRead", () => {
     })
     const result = await outcomeOf(read({ path: "injected.mp3" }, ctx, native))
     expect(result.ok).toBe(true)
-    const value = (result as { ok: true; value: { content: unknown[]; metadata: Record<string, unknown> } }).value
+    const value = (result as { ok: true; value: { output: Record<string, unknown>; content: unknown[]; metadata: Record<string, unknown> } }).value
+    expect(value.output.type).toBe("media")
+    expect(value.output.mime).toBe("audio/mpeg")
+    expect("content" in value.output).toBe(false)
     expect(value.content).toHaveLength(1)
     expect((value.content[0] as { type: string }).type).toBe("text")
     const note = String((value.content[0] as { text: string }).text)

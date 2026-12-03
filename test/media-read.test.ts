@@ -25,9 +25,17 @@ describe("readMediaFile", () => {
     expect((file as { name?: string }).name).toBe("media/clip.mp3")
     expect(result.metadata).toEqual({ truncated: false })
 
-    // Same bytes ride inside the output blob for the client UI.
-    const outputBytes = Buffer.from((result.output as { content: string }).content, "base64")
-    expect(Buffer.compare(Buffer.from(bytes), outputBytes)).toBe(0)
+    // Output matches OpenCode's ReadTool.MediaContent descriptor (no inline base64 blob).
+    expect(result.output.type).toBe("media")
+    expect(result.output.mime).toBe("audio/mpeg")
+    expect(result.output.name).toBe("clip.mp3")
+    expect(result.output.uri.startsWith("file://")).toBe(true)
+    expect("content" in result.output).toBe(false)
+    expect("encoding" in result.output).toBe(false)
+
+    // Same bytes ride in `base64` for raw-body stash delivery and in the content data URL.
+    const stashedBytes = Buffer.from(result.base64, "base64")
+    expect(Buffer.compare(Buffer.from(bytes), stashedBytes)).toBe(0)
   })
 
   test("video file reads with a video acknowledgement", async () => {
@@ -38,9 +46,10 @@ describe("readMediaFile", () => {
     const result = await readMediaFile(abs, "recordings/clip.mkv", "video/x-matroska")
     const [text] = result.content
     expect((text as { text: string }).text).toBe("Video read successfully")
-    expect((result.output as { mime: string }).mime).toBe("video/x-matroska")
-    expect((result.output as { name: string; encoding: string; type: string }).name).toBe("clip.mkv")
-    expect((result.output as { uri: string }).uri.startsWith("file://")).toBe(true)
+    expect(result.output.type).toBe("media")
+    expect(result.output.mime).toBe("video/x-matroska")
+    expect(result.output.name).toBe("clip.mkv")
+    expect(result.output.uri.startsWith("file://")).toBe(true)
   })
 
   test("read errors surface as plain Errors", async () => {

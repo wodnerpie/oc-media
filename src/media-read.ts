@@ -4,13 +4,14 @@ import { pathToFileURL } from "node:url"
 
 /**
  * Turn a media file on disk into the exact result shape the native Read tool
- * produces for images and PDFs (`read.ts::toModelContent`), so persistence,
- * `toolFileMedia` lowering, and capability-based stripping all behave
- * identically downstream.
+ * produces for images and PDFs (`ReadTool.MediaContent` + `toModelContent`),
+ * so schema validation, persistence, `toolFileMedia` lowering, and
+ * capability-based stripping all behave identically downstream.
  *
  * The returned content is `[acknowledgement text, file part]`; the model
- * receives the file part as inline media (data URL), while `output` keeps a
- * `file://` URI plus base64 for the client UI.
+ * receives the file part as inline media (data URL), while `output` keeps the
+ * compact `{ type: "media", uri, mime, name }` descriptor expected by
+ * OpenCode's `ReadTool.MediaContent` schema.
  */
 
 export interface TextContentLike {
@@ -25,17 +26,19 @@ export interface FileContentLike {
   readonly name?: string
 }
 
+export interface MediaOutputLike {
+  readonly type: "media"
+  readonly uri: string
+  readonly name: string
+  readonly mime: string
+}
+
 export interface MediaResult {
-  readonly output: {
-    readonly type: "file"
-    readonly uri: string
-    readonly name: string
-    readonly content: string
-    readonly encoding: "base64"
-    readonly mime: string
-  }
+  readonly output: MediaOutputLike
   readonly content: readonly [TextContentLike, FileContentLike]
   readonly metadata: { readonly truncated: false }
+  /** Raw base64 payload (used by raw-body stash delivery, not stored in `output`). */
+  readonly base64: string
   /** Binary size of the file (not the base64 length). */
   readonly sizeBytes: number
 }
@@ -51,11 +54,9 @@ export function mediaResultFromBytes(bytes: Buffer, absolute: string, displayPat
 
   return {
     output: {
-      type: "file",
+      type: "media",
       uri: pathToFileURL(absolute).href,
       name: basename(absolute),
-      content: base64,
-      encoding: "base64",
       mime,
     },
     content: [
@@ -63,6 +64,7 @@ export function mediaResultFromBytes(bytes: Buffer, absolute: string, displayPat
       { type: "file", uri: `data:${mime};base64,${base64}`, mime, name: displayPath },
     ],
     metadata: { truncated: false },
+    base64,
     sizeBytes: bytes.byteLength,
   }
 }
