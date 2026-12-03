@@ -5,7 +5,14 @@ import { modalityOfMime, type MediaCapabilities, type MediaModality, type ModelR
 import { decide } from "./decide.ts"
 import { remuxFailedError, transportRefusedError } from "./errors.ts"
 import { type MediaStash, newAttachmentToken, noteTextFor, type StashedMedia } from "./injection.ts"
-import { mediaResultFromBytes, probeMediaContent, readMediaFile, statFile, type MediaResult } from "./media-read.ts"
+import {
+  mediaResultFromBytes,
+  probeMediaContent,
+  readMediaFile,
+  statFile,
+  type MediaOutputFormat,
+  type MediaResult,
+} from "./media-read.ts"
 import type { Options } from "./options.ts"
 import { containsDirectory, isNativeBinaryFileFailure, resolveWorkspacePath } from "./paths.ts"
 import { remuxToMp4, shouldRemux, type RemuxResult } from "./remux.ts"
@@ -46,6 +53,8 @@ export interface EffectExecutorDeps {
   ) => Effect.Effect<boolean>
   /** Container remuxing (defaults to the real FFmpeg-backed implementation). */
   readonly remux?: (absolute: string) => Promise<RemuxResult>
+  /** Output descriptor format matching the host OpenCode's `read` schema (defaults to `"media"`). */
+  readonly outputFormat?: () => MediaOutputFormat
 }
 
 export type EffectWrappedRead = (
@@ -139,6 +148,7 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
         if (!isNativeBinaryFileFailure(outcome.failure)) return yield* Effect.fail(outcome.failure)
       }
 
+      const outputFormat = deps.outputFormat?.() ?? "media"
       let media: MediaResult
       if (inject && shouldRemux(mime)) {
         // The transport serving this route rejects the container outright
@@ -149,9 +159,9 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
         if (!remuxed.ok) {
           return yield* Effect.fail(remuxFailedError({ path: raw, mime, reason: remuxed.reason }))
         }
-        media = mediaResultFromBytes(remuxed.bytes, absolute, raw, "video/mp4")
+        media = mediaResultFromBytes(remuxed.bytes, absolute, raw, "video/mp4", outputFormat)
       } else {
-        media = yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime))
+        media = yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime, outputFormat))
       }
       if (!inject) {
         return {
