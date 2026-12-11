@@ -18,7 +18,15 @@ import { Plugin } from "@opencode/plugin/effect"
 import { CapabilityCache } from "./capability-cache.ts"
 import { createEffectRead } from "./executor.ts"
 import { describeReadTool, mediaGuidanceFor, MEDIA_GUIDANCE_MARK } from "./describe.ts"
-import { injectMediaIntoChatBody, isChatShapedPackage, MediaStash } from "./injection.ts"
+import {
+  decodeJsonBody,
+  encodeJsonBody,
+  injectMediaIntoChatBody,
+  injectMediaIntoResponsesBody,
+  isTypedSafePackage,
+  MediaStash,
+} from "./injection.ts"
+import { detectMediaOutputFormat, type MediaOutputFormat } from "./media-read.ts"
 import { resolveOptions } from "./options.ts"
 import { TransportRefusals, sanitizeRefusedMedia } from "./transport-refusals.ts"
 import { type MediaCapabilities, type MediaModality, type ModelInfoLike, type ModelRefLike } from "./capabilities.ts"
@@ -91,6 +99,7 @@ export default Plugin.define({
       // hash of the note text that stands in for them in the conversation
       // (see injection.ts): entries belong to the reading session only.
       const mediaStash = new MediaStash()
+      let outputFormat: MediaOutputFormat = "media"
       const readExecutor = createEffectRead({
         options,
         directory,
@@ -99,17 +108,20 @@ export default Plugin.define({
         sessionModel,
         transportRefused: (ref, modality) => refusals.isRefused(ref, modality),
         stash: mediaStash,
+        outputFormat: () => outputFormat,
         injectDelivery: (ref, modality) =>
           Effect.gen(function* () {
             if (!options.inject) return false
             // A learned refusal means the typed layer provably cannot carry
             // this modality on this route; injection is then the only path.
             if (refusals.isRefused(ref, modality)) return true
-            // Chat-shaped routes refuse audio/video media parts by design, so
-            // deliver through the raw body from the first read instead of
-            // poisoning one attempt to learn what the catalog already says.
+            // Since OpenCode v2.5.x core strips typed audio/video parts on
+            // every api except generate-content/interactions, raw-body
+            // delivery is the only path on all other routes (chat-shaped
+            // adapters refuse the parts outright; responses-shaped ones get
+            // theirs stripped at dispatch). Google packages keep typed.
             const pkg = yield* capabilities.packageForEffect(ref)
-            return isChatShapedPackage(pkg)
+            return pkg !== undefined && !isTypedSafePackage(pkg)
           }),
       })
 
@@ -133,6 +145,7 @@ export default Plugin.define({
         .transform((editor) => {
           const current = editor.get("read")
           if (current === undefined) return
+          outputFormat = detectMediaOutputFormat(current.output)
           const execute = current.execute as unknown as { [wrappedMarker]?: true }
           if (execute !== null && typeof execute === "object" && execute[wrappedMarker]) return
           baseDescription ??= current.description
@@ -223,27 +236,107 @@ export default Plugin.define({
             if (caps.video === true) allowed.add("video")
             if (allowed.size === 0) return
 
-            const bodyOutcome = yield* Effect.result(
-              Effect.tryPromise(() => request.clone().json() as Promise<unknown>),
+            const incomingEncoding = request.headers.get("content-encoding")
+            const rawOutcome = yield* Effect.result(
+              Effect.tryPromise(() => request.clone().arrayBuffer()),
             )
-            if (Result.isFailure(bodyOutcome)) return
-            const body = bodyOutcome.success
-            if (body === null || typeof body !== "object") return
-            const injected = injectMediaIntoChatBody(
+            if (Result.isFailure(rawOutcome)) {
+              yield* Effect.logWarning(
+                `[oc-media] skipped raw-body injection: failed to read request body (content-encoding=${incomingEncoding ?? "none"})`,
+              ).pipe(Effect.ignore)
+              return
+            }
+            const body = decodeJsonBody(new Uint8Array(rawOutcome.success), incomingEncoding)
+            if (body === null || typeof body !== "object") {
+              yield* Effect.logWarning(
+                `[oc-media] skipped raw-body injection: unable to decode JSON request body (content-encoding=${incomingEncoding ?? "none"})`,
+              ).pipe(Effect.ignore)
+              return
+            }
+            let injected = injectMediaIntoChatBody(
               body as { messages?: unknown },
               mediaStash,
               String(event.sessionID),
               allowed,
               MAX_INJECTED_PARTS,
             )
-            if (injected === 0) return
+            if (injected < MAX_INJECTED_PARTS) {
+              injected += injectMediaIntoResponsesBody(
+                body as { input?: unknown },
+                mediaStash,
+                String(event.sessionID),
+                allowed,
+                MAX_INJECTED_PARTS - injected,
+              )
+            }
+            if (injected === 0) {
+              yield* Effect.logWarning(
+                `[oc-media] skipped raw-body injection: no media parts matched the outgoing body (body keys: ${Object.keys(body as object).join(",")})`,
+              ).pipe(Effect.ignore)
+              return
+            }
 
+            const encoded = encodeJsonBody(body, incomingEncoding)
             const headers = new Headers(request.headers)
             headers.delete("content-length")
-            event.request = new Request(request, { method: request.method, headers, body: JSON.stringify(body) })
+            if (encoded.contentEncoding === undefined) headers.delete("content-encoding")
+            else headers.set("content-encoding", encoded.contentEncoding)
+            event.request = new Request(request, { method: request.method, headers, body: encoded.bytes })
           }),
         )
-        .pipe(Effect.ignore({ message: "[oc-media] http.request hook registration failed" }))
+        .pipe(
+          Effect.matchEffect({
+            onFailure: (cause) => Effect.logWarning(`[oc-media] http.request hook registration failed: ${String(cause)}`),
+            onSuccess: () => Effect.void,
+          }),
+        )
+
+      // WebSocket transports never pass through the http.request hook above:
+      // the serialized request rides in `experimental.ws.send` frames
+      // (e.g. Responses `response.create` frames carrying `input[]`). Splice
+      // the stashed media into the frame body there instead.
+      yield* ctx.session
+        .hook("experimental.ws.send", (event) =>
+          Effect.gen(function* () {
+            if (mediaStash.size() === 0) return
+            const caps = yield* capabilities.forEffect(event.model)
+            const allowed = new Set<MediaModality>()
+            if (caps.audio === true) allowed.add("audio")
+            if (caps.video === true) allowed.add("video")
+            if (allowed.size === 0) return
+            let body: unknown
+            try {
+              body = JSON.parse(String(event.frame))
+            } catch {
+              return
+            }
+            if (body === null || typeof body !== "object") return
+            let injected = injectMediaIntoChatBody(
+              body as { messages?: unknown },
+              mediaStash,
+              String(event.sessionID),
+              allowed,
+              MAX_INJECTED_PARTS,
+            )
+            if (injected < MAX_INJECTED_PARTS) {
+              injected += injectMediaIntoResponsesBody(
+                body as { input?: unknown },
+                mediaStash,
+                String(event.sessionID),
+                allowed,
+                MAX_INJECTED_PARTS - injected,
+              )
+            }
+            if (injected === 0) {
+              yield* Effect.logWarning(
+                `[oc-media] skipped ws frame injection: no media parts matched the outgoing frame (body keys: ${Object.keys(body as object).join(",")})`,
+              ).pipe(Effect.ignore)
+              return
+            }
+            event.frame = JSON.stringify(body)
+          }),
+        )
+        .pipe(Effect.ignore({ message: "[oc-media] ws.send hook registration failed" }))
 
       // ---- Session stash lifetime ------------------------------------------
       // Entries are owned by the session that read them (injection.ts); this

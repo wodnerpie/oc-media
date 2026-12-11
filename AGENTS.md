@@ -41,8 +41,8 @@ src/
   capability-cache.ts  Effect TTL cache over ctx.model.list() (+ transport package lookup)
   media-read.ts        file read → native image/PDF-shaped result (+ size for the stash)
   injection.ts         raw-body delivery: session-scoped MediaStash, note texts (+ random
-                       attachment tokens), input_audio/video_url parts, chat-body splicing,
-                       chat-shaped package detection
+                       attachment tokens), input_audio/video_url + input_video parts, chat- and responses-body splicing,
+                       typed-safe (Google) vs chat-shaped package detection
   transport-refusals.ts learned transport refusals + outgoing-history sanitization
   errors.ts            model-facing error messages
   options.ts           option parsing
@@ -66,13 +66,18 @@ test/                  bun tests at the module seams
 5. Zero-byte media files get their own error; oversize files name real size + limit.
 6. **Raw-body injection never bypasses the capability gate.** Injection only fires for
    modalities the dispatching model declares (`capabilities.forEffect(event.model)`), and
-   chat-shaped delivery is chosen by the catalog `package` field — never by a hardcoded
-   model list. Preserve the original audio tool-result note text as the stash lookup key.
-   In the outbound request only, put tool-read `input_audio` in a synthetic user message
-   after the complete tool-result group. Keep `video_url` inline (`injection.ts`).
+   delivery is chosen by the catalog `package` field — never by a hardcoded model list.
+   Since OpenCode v2.5.x core strips typed audio/video parts on every api except
+   `generate-content`/`interactions`, the typed path survives only on the Google
+   packages (`isTypedSafePackage`); every other declared route delivers by injection,
+   splicing chat bodies (`messages`) and responses bodies (`input`) alike, on both the
+   `http.request` hook and `experimental.ws.send` frames. Preserve the original audio
+   tool-result note text as the stash lookup key. In the outbound request only, put
+   tool-read `input_audio` in a synthetic user message after the complete tool-result
+   group. Keep chat `video_url` inline (`injection.ts`).
 7. **Stash entries are owned by the session that read them.** Notes embed a random 128-bit
    attachment token (`newAttachmentToken`), the stash binds `sessionId` into both the entry
-   key and `find`, and the `http.request` hook passes the dispatching session — never
+   key and `find`, and the `http.request`/`experimental.ws.send` hooks pass the dispatching session — never
    reduce lookup to description/filename matching (that is the cross-session disclosure
    vector, see `test/injection.test.ts` "session isolation"). Lifetime: entries are dropped
    on `session.deleted` and re-homed only along a `session.forked` parent→child lineage;
@@ -90,3 +95,9 @@ Seams (test here): `decide` matrix, `describeReadTool` text, capability derivati
 `createEffectRead` flows with a stubbed native executor, `injectMediaIntoChatBody` +
 `MediaStash`, path helpers. `src/index.ts` transform/hook wiring is thin glue validated
 live against OpenCode, not mocked.
+
+Operational pitfall: after editing `package.json` (especially renaming the package), the
+hot-reload instance can be disposed without a working replacement — media reads then fall
+back to native and fail confusingly with no `[oc-media]` log lines. Run
+`opencode service restart` and re-test; startup load resolves the local directory by its
+root `index.ts` regardless of the package name.

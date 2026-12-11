@@ -5,7 +5,14 @@ import { modalityOfMime, type MediaCapabilities, type MediaModality, type ModelR
 import { decide } from "./decide.ts"
 import { remuxFailedError, transportRefusedError } from "./errors.ts"
 import { type MediaStash, newAttachmentToken, noteTextFor, type StashedMedia } from "./injection.ts"
-import { mediaResultFromBytes, probeMediaContent, readMediaFile, statFile, type MediaResult } from "./media-read.ts"
+import {
+  mediaResultFromBytes,
+  probeMediaContent,
+  readMediaFile,
+  statFile,
+  type MediaOutputFormat,
+  type MediaResult,
+} from "./media-read.ts"
 import type { Options } from "./options.ts"
 import { containsDirectory, isNativeBinaryFileFailure, resolveWorkspacePath } from "./paths.ts"
 import { remuxToMp4, shouldRemux, type RemuxResult } from "./remux.ts"
@@ -46,6 +53,8 @@ export interface EffectExecutorDeps {
   ) => Effect.Effect<boolean>
   /** Container remuxing (defaults to the real FFmpeg-backed implementation). */
   readonly remux?: (absolute: string) => Promise<RemuxResult>
+  /** Output descriptor format matching the host OpenCode's `read` schema (defaults to `"media"`). */
+  readonly outputFormat?: () => MediaOutputFormat
 }
 
 export type EffectWrappedRead = (
@@ -135,10 +144,20 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
       // over; a denial propagates its error unchanged.
       if (!isInternal(absolute)) {
         const outcome = yield* Effect.result(native(input, context))
-        if (Result.isSuccess(outcome)) return outcome.success
-        if (!isNativeBinaryFileFailure(outcome.failure)) return yield* Effect.fail(outcome.failure)
+        if (Result.isSuccess(outcome)) {
+          // Since OpenCode v2.5.x the native read itself ingests audio/video
+          // and succeeds, returning a typed media result. Returning it
+          // directly would bypass stash/injection, and core dispatch then
+          // strips it on every api except generate-content/interactions.
+          // The approval has happened, so fall through and let the media
+          // path below re-read and deliver the file our way.
+          if (!isNativeMediaSuccess(outcome.success, modality)) return outcome.success
+        } else if (!isNativeBinaryFileFailure(outcome.failure)) {
+          return yield* Effect.fail(outcome.failure)
+        }
       }
 
+      const outputFormat = deps.outputFormat?.() ?? "media"
       let media: MediaResult
       if (inject && shouldRemux(mime)) {
         // The transport serving this route rejects the container outright
@@ -149,11 +168,17 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
         if (!remuxed.ok) {
           return yield* Effect.fail(remuxFailedError({ path: raw, mime, reason: remuxed.reason }))
         }
-        media = mediaResultFromBytes(remuxed.bytes, absolute, raw, "video/mp4")
+        media = mediaResultFromBytes(remuxed.bytes, absolute, raw, "video/mp4", outputFormat)
       } else {
-        media = yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime))
+        media = yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime, outputFormat))
       }
-      if (!inject) return media
+      if (!inject) {
+        return {
+          output: media.output,
+          content: media.content,
+          metadata: media.metadata,
+        }
+      }
 
       // Raw-body delivery: the tool result carries a plain-text note (which
       // lowers cleanly on every route) and the bytes go into the stash; the
@@ -167,7 +192,7 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
         mime: delivered,
         name: raw,
         sizeBytes: media.sizeBytes,
-        base64: media.output.content,
+        base64: media.base64,
         sessionId: context.sessionID,
         token: newAttachmentToken(),
       }
@@ -179,6 +204,19 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
       }
     })
   }
+}
+
+/** Did the native read succeed by ingesting this audio/video file itself? */
+function isNativeMediaSuccess(result: unknown, modality: MediaModality): boolean {
+  if (result === null || typeof result !== "object") return false
+  const output = (result as { output?: unknown }).output
+  if (output === null || typeof output !== "object") return false
+  const descriptor = output as { type?: unknown; mime?: unknown }
+  return (
+    descriptor.type === "media" &&
+    typeof descriptor.mime === "string" &&
+    modalityOfMime(descriptor.mime) === modality
+  )
 }
 
 function mediaModality(mime: string): MediaModality | null {

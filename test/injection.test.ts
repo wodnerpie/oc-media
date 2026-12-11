@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib"
 import {
   audioFormatOf,
+  decodeJsonBody,
+  encodeJsonBody,
   humanSize,
   injectMediaIntoChatBody,
+  injectMediaIntoResponsesBody,
   isChatShapedPackage,
+  isTypedSafePackage,
   MediaStash,
   mediaPartsFor,
   modalityOfStashed,
@@ -209,6 +214,62 @@ describe("media parts", () => {
     expect(isChatShapedPackage("@opencode/ai/providers/openai")).toBe(false)
     expect(isChatShapedPackage(undefined)).toBe(false)
   })
+
+  test("typed-safe packages are only the Google generate-content/interactions routes", () => {
+    expect(isTypedSafePackage("@opencode/ai/providers/google")).toBe(true)
+    expect(isTypedSafePackage("@opencode/ai/providers/google/interactions")).toBe(true)
+    expect(isTypedSafePackage("@opencode/ai/providers/openai/responses")).toBe(false)
+    expect(isTypedSafePackage("@opencode/ai/providers/openai-compatible")).toBe(false)
+    expect(isTypedSafePackage("@opencode/ai/providers/anthropic")).toBe(false)
+    expect(isTypedSafePackage(undefined)).toBe(false)
+  })
+})
+
+describe("injectMediaIntoResponsesBody", () => {
+  test("video note in a function_call_output is delivered in a following user item", () => {
+    const stash = stashWith(VIDEO)
+    const body: { input: unknown[] } = {
+      input: [
+        { type: "function_call_output", call_id: "call_1", output: noteTextFor(VIDEO) },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "describe it" }] },
+      ],
+    }
+    expect(injectMediaIntoResponsesBody(body, stash, "ses_a", ALL, 8)).toBe(1)
+    expect(body.input).toEqual([
+      { type: "function_call_output", call_id: "call_1", output: noteTextFor(VIDEO) },
+      {
+        role: "user",
+        content: [{ type: "input_video", video_url: "data:video/mp4;base64,dmlkZW8=" }],
+      },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "describe it" }] },
+    ])
+  })
+
+  test("audio note is delivered as input_audio in a following user item", () => {
+    const stash = stashWith(AUDIO)
+    const body: { input: unknown[] } = {
+      input: [{ type: "function_call_output", call_id: "call_1", output: noteTextFor(AUDIO) }],
+    }
+    expect(injectMediaIntoResponsesBody(body, stash, "ses_a", ALL, 8)).toBe(1)
+    expect(body.input).toEqual([
+      { type: "function_call_output", call_id: "call_1", output: noteTextFor(AUDIO) },
+      {
+        role: "user",
+        content: [{ type: "input_audio", input_audio: { data: "YXVkaW8=", format: "wav" } }],
+      },
+    ])
+  })
+
+  test("another session's note matches nothing", () => {
+    const stash = stashWith(VIDEO)
+    const body: { input: unknown[] } = {
+      input: [{ type: "function_call_output", call_id: "call_1", output: noteTextFor(VIDEO) }],
+    }
+    expect(injectMediaIntoResponsesBody(body, stash, "ses_other", ALL, 8)).toBe(0)
+    expect(body.input).toEqual([
+      { type: "function_call_output", call_id: "call_1", output: noteTextFor(VIDEO) },
+    ])
+  })
 })
 
 describe("injectMediaIntoChatBody", () => {
@@ -227,6 +288,14 @@ describe("injectMediaIntoChatBody", () => {
         ],
       },
     ])
+  })
+
+  test("messages-shaped tool_result blocks are deliberately not spliced (gateway has no perceivable shape)", () => {
+    const stash = stashWith(VIDEO)
+    const block = { type: "tool_result", tool_use_id: "toolu_1", content: noteTextFor(VIDEO) }
+    const body: { messages: unknown[] } = { messages: [{ role: "user", content: [block] }] }
+    expect(injectMediaIntoChatBody(body, stash, "ses_a", ALL, 8)).toBe(0)
+    expect(body.messages).toEqual([{ role: "user", content: [block] }])
   })
 
   test("audio follows the complete parallel tool-result group even at the injection limit", () => {
@@ -368,5 +437,54 @@ describe("injectMediaIntoChatBody", () => {
     expect(injectMediaIntoChatBody({}, stash, "ses_a", ALL, 8)).toBe(0)
     expect(injectMediaIntoChatBody({ messages: "nope" }, stash, "ses_a", ALL, 8)).toBe(0)
     expect(injectMediaIntoChatBody({ messages: [] }, stash, "ses_a", ALL, 8)).toBe(0)
+  })
+})
+
+describe("decodeJsonBody", () => {
+  const payload = { messages: [{ role: "tool", content: "ok" }] }
+  const plain = Buffer.from(JSON.stringify(payload), "utf8")
+
+  test("decodes uncompressed JSON bodies", () => {
+    expect(decodeJsonBody(plain, null)).toEqual(payload)
+    expect(decodeJsonBody(plain, "")).toEqual(payload)
+    expect(decodeJsonBody(plain, "identity")).toEqual(payload)
+  })
+
+  test("decodes gzip, deflate, and brotli compressed JSON bodies", () => {
+    expect(decodeJsonBody(gzipSync(plain), "gzip")).toEqual(payload)
+    expect(decodeJsonBody(gzipSync(plain), "GZIP")).toEqual(payload)
+    expect(decodeJsonBody(deflateSync(plain), "deflate")).toEqual(payload)
+    expect(decodeJsonBody(brotliCompressSync(plain), "br")).toEqual(payload)
+  })
+
+  test("returns undefined on unknown encodings or corrupt payloads", () => {
+    expect(decodeJsonBody(plain, "zstd")).toBeUndefined()
+    expect(decodeJsonBody(Buffer.from("not-gzip"), "gzip")).toBeUndefined()
+    expect(decodeJsonBody(Buffer.from("{bad"), null)).toBeUndefined()
+  })
+})
+
+describe("encodeJsonBody", () => {
+  const payload = {
+    messages: [
+      { role: "user", content: "long conversation context ".repeat(200) },
+      { role: "tool", content: [{ type: "text", text: "ok" }] },
+    ],
+  }
+
+  test("preserves uncompressed JSON when no content-encoding was set", () => {
+    const encoded = encodeJsonBody(payload, null)
+    expect(encoded.contentEncoding).toBeUndefined()
+    expect(decodeJsonBody(encoded.bytes, encoded.contentEncoding)).toEqual(payload)
+  })
+
+  test("round-trips gzip, deflate, and brotli while compressing the payload", () => {
+    const plainBytes = Buffer.byteLength(JSON.stringify(payload), "utf8")
+    for (const encoding of ["gzip", "x-gzip", "deflate", "br"] as const) {
+      const encoded = encodeJsonBody(payload, encoding)
+      expect(encoded.contentEncoding).toBe(encoding)
+      expect(encoded.bytes.byteLength).toBeLessThan(plainBytes)
+      expect(decodeJsonBody(encoded.bytes, encoded.contentEncoding)).toEqual(payload)
+    }
   })
 })

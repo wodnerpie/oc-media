@@ -1,18 +1,18 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
-  "name": "oc-media",
-  "version": "0.1.2",
-  "description": "OpenCode plugin: teaches the native Read tool to ingest audio and video files, gated live by each model's real input modalities from models.dev.",
+  "name": "@scsndbb/oc-media",
+  "version": "0.2.0",
+  "description": "OpenCode plugin: teaches the native Read tool to ingest audio and video files, gated live by each model's real input modalities from models.dev. Adapted for OpenCode v2.5.x.",
   "type": "module",
   "license": "MIT",
-  "author": "wodnerpie",
+  "author": "wodnerpie (original author), scsndbb (maintainer)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wodnerpie/oc-media.git"
+    "url": "git+https://github.com/hhhhhhh520/opencode-oc-media.git"
   },
-  "homepage": "https://github.com/wodnerpie/oc-media#readme",
+  "homepage": "https://github.com/hhhhhhh520/opencode-oc-media#readme",
   "bugs": {
-    "url": "https://github.com/wodnerpie/oc-media/issues"
+    "url": "https://github.com/hhhhhhh520/opencode-oc-media/issues"
   },
   "keywords": [
     "opencode",
@@ -31,6 +31,9 @@
   ],
   "exports": {
     ".": "./index.ts"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

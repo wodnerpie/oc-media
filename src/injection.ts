@@ -26,6 +26,15 @@
  * so no other session's request can ever receive them.
  */
 import { createHash, randomBytes } from "node:crypto"
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  constants as zlibConstants,
+  deflateSync,
+  gunzipSync,
+  gzipSync,
+  inflateSync,
+} from "node:zlib"
 import type { MediaModality } from "./capabilities.ts"
 
 export interface StashedMedia {
@@ -225,6 +234,22 @@ export function isChatShapedPackage(pkg: string | undefined): boolean {
   return CHAT_SHAPED_PACKAGES.some((name) => pkg === name || pkg.startsWith(`${name}/`))
 }
 
+/**
+ * Packages whose typed media parts survive OpenCode core dispatch. Since
+ * v2.5.x, core strips audio/video parts unless the model's api is
+ * `generate-content` or `interactions` (both Google packages) — every other
+ * route must deliver media through raw-body injection instead.
+ */
+const TYPED_SAFE_PACKAGES = [
+  "@opencode/ai/providers/google",
+  "@opencode/ai/providers/google/interactions",
+] as const
+
+export function isTypedSafePackage(pkg: string | undefined): boolean {
+  if (typeof pkg !== "string" || pkg.length === 0) return false
+  return TYPED_SAFE_PACKAGES.some((name) => pkg === name || pkg.startsWith(`${name}/`))
+}
+
 export interface ChatBodyLike {
   messages?: unknown
 }
@@ -281,15 +306,25 @@ export function injectMediaIntoChatBody(
     }
     if (!Array.isArray(content)) continue
     for (let index = 0; index < content.length && injected < maxParts; index++) {
-      const part = content[index] as { type?: unknown; text?: unknown } | null
-      if (part === null || typeof part !== "object" || part.type !== "text" || typeof part.text !== "string") continue
-      const parts = partsForText(part.text, stash, sessionId, allowed, maxParts - injected)
-      if (parts.length === 0) continue
-      if (!deferAudio(message.role, part.text, parts)) {
-        content.splice(index + 1, 0, ...parts)
-        index += parts.length
+      const part = content[index] as { type?: unknown; text?: unknown; content?: unknown } | null
+      if (part === null || typeof part !== "object") continue
+      // Messages-shaped tool_result blocks are deliberately not spliced:
+      // every block shape probed on the OpenCode Go messages route
+      // (video_url/image/document, sibling or nested) was dropped or
+      // rejected by the gateway translator, so the honest placeholder
+      // note is the delivery there. See ADAPTATION.md.
+      if (part.type === "tool_result") continue
+      const texts = part.type === "text" && typeof part.text === "string" ? [part.text] : []
+      for (const text of texts) {
+        if (injected >= maxParts) break
+        const parts = partsForText(text, stash, sessionId, allowed, maxParts - injected)
+        if (parts.length === 0) continue
+        if (!deferAudio(message.role, text, parts)) {
+          content.splice(index + 1, 0, ...parts)
+          index += parts.length
+        }
+        injected += parts.length
       }
-      injected += parts.length
     }
   }
   flushAudio()
@@ -297,7 +332,18 @@ export function injectMediaIntoChatBody(
   return injected
 }
 
-function partsForText(
+export function mediaPartsForResponses(media: StashedMedia): unknown[] {
+  const modality = modalityOfStashed(media)
+  if (modality === "audio") {
+    return [{ type: "input_audio", input_audio: { data: media.base64, format: audioFormatOf(media.mime) } }]
+  }
+  if (modality === "video") {
+    return [{ type: "input_video", video_url: `data:${media.mime};base64,${media.base64}` }]
+  }
+  return []
+}
+
+function responsesPartsForText(
   text: string,
   stash: MediaStash,
   sessionId: string,
@@ -309,5 +355,142 @@ function partsForText(
   if (!media) return []
   const modality = modalityOfStashed(media)
   if (modality === null || !allowed.has(modality)) return []
-  return mediaPartsFor(media)
+  return mediaPartsForResponses(media)
+}
+
+function noteTextsOf(item: Record<string, unknown>): string[] {
+  const texts: string[] = []
+  for (const field of ["output", "content"] as const) {
+    const value = item[field]
+    if (typeof value === "string") texts.push(value)
+    else if (Array.isArray(value)) {
+      for (const part of value) {
+        if (part !== null && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          texts.push((part as { text: string }).text)
+        }
+      }
+    }
+  }
+  return texts
+}
+
+/**
+ * Splice stashed media into an OpenAI Responses-shaped request body
+ * (`input[]` items). Tool results ride as `function_call_output` items whose
+ * output carries the stash note; the media itself is delivered in a
+ * synthetic user item after the tool-result group, mirroring the audio
+ * placement that gateways accept. Mutates the body; returns parts injected.
+ */
+export function injectMediaIntoResponsesBody(
+  body: { input?: unknown },
+  stash: MediaStash,
+  sessionId: string,
+  allowed: ReadonlySet<MediaModality>,
+  maxParts: number,
+): number {
+  const input = body.input
+  if (!Array.isArray(input) || maxParts <= 0 || allowed.size === 0) return 0
+  let injected = 0
+  const rewritten: unknown[] = []
+  const pending: unknown[] = []
+  const flush = () => {
+    if (pending.length > 0) rewritten.push({ role: "user", content: pending.splice(0) })
+  }
+  const isToolResult = (item: Record<string, unknown> | undefined): boolean =>
+    item?.type === "function_call_output" || item?.role === "tool"
+  for (const raw of input) {
+    const item =
+      raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined
+    if (!isToolResult(item)) flush()
+    rewritten.push(raw)
+    if (!item || !isToolResult(item) || injected >= maxParts) continue
+    for (const text of noteTextsOf(item)) {
+      if (injected >= maxParts) break
+      const parts = responsesPartsForText(text, stash, sessionId, allowed, maxParts - injected)
+      pending.push(...parts)
+      injected += parts.length
+    }
+  }
+  flush()
+  if (rewritten.length !== input.length) body.input = rewritten
+  return injected
+}
+
+function partsForText(
+  text: string,
+  stash: MediaStash,
+  sessionId: string,
+  allowed: ReadonlySet<MediaModality>,
+  budget: number,
+  makeParts: (media: StashedMedia) => unknown[] = mediaPartsFor,
+): unknown[] {
+  if (budget <= 0) return []
+  const media = stash.find(text, sessionId)
+  if (!media) return []
+  const modality = modalityOfStashed(media)
+  if (modality === null || !allowed.has(modality)) return []
+  return makeParts(media)
+}
+
+/**
+ * Decode a JSON request body that may have been compressed by OpenCode's
+ * outbound HTTP client (e.g. `Content-Encoding: gzip` on large chat payloads).
+ * Returns `undefined` if the encoding is unrecognized or the payload is not
+ * valid JSON.
+ */
+export function decodeJsonBody(bytes: Uint8Array, contentEncoding: string | null | undefined): unknown {
+  const encoding = (contentEncoding ?? "").trim().toLowerCase()
+  let plain: Uint8Array
+  try {
+    if (encoding === "" || encoding === "identity") {
+      plain = bytes
+    } else if (encoding === "gzip" || encoding === "x-gzip") {
+      plain = gunzipSync(bytes)
+    } else if (encoding === "deflate") {
+      plain = inflateSync(bytes)
+    } else if (encoding === "br") {
+      plain = brotliDecompressSync(bytes)
+    } else {
+      return undefined
+    }
+    return JSON.parse(new TextDecoder().decode(plain))
+  } catch {
+    return undefined
+  }
+}
+
+export interface EncodedJsonBody {
+  readonly bytes: Uint8Array<ArrayBuffer>
+  readonly contentEncoding: string | undefined
+}
+
+function toArrayBufferView(buf: Buffer): Uint8Array<ArrayBuffer> {
+  const copy = new Uint8Array(new ArrayBuffer(buf.byteLength))
+  copy.set(buf)
+  return copy
+}
+
+/**
+ * Re-serialize an injected JSON body while preserving the incoming request's
+ * compression contract (fast level-1 compression) so long text histories do
+ * not lose compression and trigger upstream 413 Payload Too Large limits.
+ */
+export function encodeJsonBody(body: unknown, contentEncoding: string | null | undefined): EncodedJsonBody {
+  const encoding = (contentEncoding ?? "").trim().toLowerCase()
+  const plain = Buffer.from(JSON.stringify(body), "utf8")
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return { bytes: toArrayBufferView(gzipSync(plain, { level: 1 })), contentEncoding: encoding }
+  }
+  if (encoding === "deflate") {
+    return { bytes: toArrayBufferView(deflateSync(plain, { level: 1 })), contentEncoding: "deflate" }
+  }
+  if (encoding === "br") {
+    return {
+      bytes: toArrayBufferView(
+        brotliCompressSync(plain, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 1 } }),
+      ),
+      contentEncoding: "br",
+    }
+  }
+  return { bytes: toArrayBufferView(plain), contentEncoding: undefined }
 }

@@ -74,7 +74,12 @@ describe("createEffectRead", () => {
     const result = await outcomeOf(read({ path: "song.mp3" }, ctx, native))
     expect(result.ok).toBe(true)
     expect(calls).toHaveLength(0)
-    const content = (result as { ok: true; value: { content: unknown[] } }).value.content
+    const value = (result as { ok: true; value: { output: Record<string, unknown>; content: unknown[] } }).value
+    expect(value.output.type).toBe("media")
+    expect(value.output.mime).toBe("audio/mpeg")
+    expect(value.output.name).toBe("song.mp3")
+    expect("content" in value.output).toBe(false)
+    const content = value.content
     expect((content[1] as { type: string }).type).toBe("file")
     expect((content[1] as { uri: string }).uri.startsWith("data:audio/mpeg;base64,")).toBe(true)
   })
@@ -124,6 +129,30 @@ describe("createEffectRead", () => {
       const { calls, native } = nativeStub({
         error: new Error(`Cannot read binary file: C:${SEP}media${SEP}movie.mp4`),
       })
+      const read = createEffectRead({ options: opts, directory: dir, capabilities: catalog, sessionModel })
+      const result = await outcomeOf(read({ path: join(outside, "movie.mp4") }, ctx, native))
+      expect(result.ok).toBe(true)
+      expect(calls).toHaveLength(1)
+      const content = (result as { ok: true; value: { content: unknown[] } }).value.content
+      expect((content[1] as { uri: string }).uri.startsWith("data:video/mp4;base64,")).toBe(true)
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test("external media: a native audio/video success falls through to our attach path", async () => {
+    const outside = join(tmpdir(), "oc-media-executor-outside-native-av")
+    await mkdir(outside, { recursive: true })
+    await writeFile(join(outside, "movie.mp4"), Buffer.from([0, 0, 0, 24, 102, 116, 121, 112]))
+    try {
+      const calls: { input: unknown }[] = []
+      const native = (input: unknown) => {
+        calls.push({ input })
+        return Effect.succeed({
+          output: { type: "media", uri: "file:///movie.mp4", mime: "video/mp4", name: "movie.mp4" },
+          content: [{ type: "text", text: "Video read successfully" }],
+        })
+      }
       const read = createEffectRead({ options: opts, directory: dir, capabilities: catalog, sessionModel })
       const result = await outcomeOf(read({ path: join(outside, "movie.mp4") }, ctx, native))
       expect(result.ok).toBe(true)
@@ -203,7 +232,10 @@ describe("createEffectRead", () => {
     })
     const result = await outcomeOf(read({ path: "injected.mp3" }, ctx, native))
     expect(result.ok).toBe(true)
-    const value = (result as { ok: true; value: { content: unknown[]; metadata: Record<string, unknown> } }).value
+    const value = (result as { ok: true; value: { output: Record<string, unknown>; content: unknown[]; metadata: Record<string, unknown> } }).value
+    expect(value.output.type).toBe("media")
+    expect(value.output.mime).toBe("audio/mpeg")
+    expect("content" in value.output).toBe(false)
     expect(value.content).toHaveLength(1)
     expect((value.content[0] as { type: string }).type).toBe("text")
     const note = String((value.content[0] as { text: string }).text)
@@ -335,5 +367,40 @@ describe("createEffectRead", () => {
     const content = (result as { ok: true; value: { content: unknown[] } }).value.content
     expect((content[1] as { uri: string }).uri.startsWith("data:video/x-matroska;base64,")).toBe(true)
     expect(calls).toHaveLength(0)
+  })
+
+  test("legacy outputFormat emits type='file' output for pre-v2.4 hosts on both typed and inject paths", async () => {
+    await writeFile(join(dir, "legacy-host.mp3"), Buffer.from([0x49, 0x44, 0x33, 4]))
+    const { native } = nativeStub()
+    const readTyped = createEffectRead({
+      options: opts,
+      directory: dir,
+      capabilities: catalog,
+      sessionModel,
+      outputFormat: () => "file",
+    })
+    const typed = await outcomeOf(readTyped({ path: "legacy-host.mp3" }, ctx, native))
+    expect(typed.ok).toBe(true)
+    const typedOut = (typed as { ok: true; value: { output: Record<string, unknown> } }).value.output
+    expect(typedOut.type).toBe("file")
+    expect(typedOut.encoding).toBe("base64")
+    expect(typeof typedOut.content).toBe("string")
+
+    const stash = new MediaStash()
+    const readInject = createEffectRead({
+      options: opts,
+      directory: dir,
+      capabilities: catalog,
+      sessionModel,
+      stash,
+      injectDelivery: () => Effect.succeed(true),
+      outputFormat: () => "file",
+    })
+    const injected = await outcomeOf(readInject({ path: "legacy-host.mp3" }, ctx, native))
+    expect(injected.ok).toBe(true)
+    const injectedOut = (injected as { ok: true; value: { output: Record<string, unknown> } }).value.output
+    expect(injectedOut.type).toBe("file")
+    expect(injectedOut.encoding).toBe("base64")
+    expect(stash.size()).toBe(1)
   })
 })

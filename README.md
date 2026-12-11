@@ -1,9 +1,17 @@
 # oc-media
 
+**English** | [简体中文](README.zh-CN.md)
+
 **[OpenCode](https://opencode.ai) plugin:** teaches the native `read` tool to ingest **audio**
 and **video** files — exactly like it already ingests images and PDFs — and adapts the Read
 tool's own description to each model's real capabilities, using the model catalog OpenCode
 derives from [models.dev](https://models.dev).
+
+This repository is the actively maintained fork adapted for **OpenCode v2.5.x**,
+based on [wodnerpie/oc-media](https://github.com/wodnerpie/oc-media) (MIT licensed).
+Published on npm as `@scsndbb/oc-media` — see [Install](#install).
+
+![Demo: OpenCode reads a video file with oc-media — the model describes the frames and narration](assets/demo.gif)
 
 No model lists are hardcoded. The plugin asks, per session, per model: *"can this model ingest
 inline audio/video?"* — and behaves accordingly:
@@ -11,7 +19,7 @@ inline audio/video?"* — and behaves accordingly:
 | The current model… | `read` on an audio/video file | Read tool description claims |
 |---|---|---|
 | **ingests that media** (e.g. Gemini) | attaches the bytes as real media content (`Audio/Video read successfully`) | says it can read audio/video files |
-| **advertises it, but runs on an OpenAI-Chat-shaped route** (OpenCode Go, OpenRouter, DeepInfra…) | delivers the bytes through the **raw request body** (`input_audio` / `video_url` parts spliced in at the last moment) — the model really hears/sees them | says it can read audio/video files |
+| **advertises it, but its api is not `generate-content`/`interactions`** (Chat or Responses routes, e.g. OpenCode Go, OpenRouter, DeepInfra…) | delivers the bytes through the **raw request body** (`input_audio` / `video_url` on Chat bodies, `input_audio` / `input_video` on Responses bodies, spliced in at the last moment over HTTP or WebSocket frames) — the model really hears/sees them | says it can read audio/video files |
 | **cannot ingest** (e.g. Claude, GPT) | fails with a precise tool error naming the file, the modality, and the model id | makes **no** audio/video claim at all |
 | has **no capability data** | fails closed with an "capabilities unknown" error (+ `allowUnknown` escape hatch) | makes no audio/video claim |
 
@@ -21,21 +29,29 @@ inline audio/video?"* — and behaves accordingly:
 // opencode.json(c)
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["oc-media@latest"]
+  "plugins": ["@scsndbb/oc-media@latest"]
 }
 ```
 
-Use the version tag — `oc-media@latest`, or pin one (e.g. `oc-media@0.1.0`) — so
-OpenCode installs the package for you. A bare `"oc-media"` entry is not
-auto-installed and is silently skipped when the package isn't already available.
+Note: the unscoped `oc-media` npm package is the original author's older
+release and does **not** include the v2.4/v2.5 adaptations in this repository
+— use the scoped package above.
 
-Local copy instead?
+Prefer running from a checkout (latest unreleased code, debugging)? Clone
+this repository and point OpenCode at your checkout instead:
+
+```sh
+git clone https://github.com/hhhhhhh520/opencode-oc-media.git
+```
 
 ```jsonc
 {
-  "plugins": ["E:/path/to/oc-media"]
+  "plugins": ["/absolute/path/to/opencode-oc-media"]
 }
 ```
+
+Use an absolute path to your clone. To update, `git pull` in the checkout —
+OpenCode loads the plugin from that directory as-is.
 
 ## What it reaches for under the hood
 
@@ -52,22 +68,32 @@ Local copy instead?
   rule plus known container signatures) runs before the media path — so `.ts` TypeScript
   source, which the mime database maps to `video/mp2t`, stays with the native text read
   instead of being rejected as video (or attached as a fake MPEG stream).
-- **Raw-body delivery for chat-shaped routes.** OpenCode's OpenAI-Chat protocol adapter refuses
+- **Raw-body delivery for non-Google routes.** OpenCode's OpenAI-Chat protocol adapter refuses
   audio/video media parts outright (`OpenAI Chat does not support media type audio/wave`) —
-  before any HTTP request exists, so no hook can repair the typed request. On those routes
-  (detected from the catalog's transport `package`, never a hardcoded model list) the read
-  result instead carries a plain-text note while the bytes go into an in-memory stash; the
-  `http.request` session hook splices provider-native content parts into the raw JSON body at
-  the last moment. Tool-read audio (`input_audio`) goes in a user message after the entire
-  tool-result group; the original audio tool result stays unchanged. Video (`video_url`)
-  stays inline. The extra user message exists only in the outbound request, not in saved
-  history. Injection only fires for modalities the dispatching model declares.
+  before any HTTP request exists, so no hook can repair the typed request. And since v2.5.x,
+  core dispatch strips typed audio/video parts on every api except
+  `generate-content`/`interactions`, even when the model declares the modality. On every
+  route except the Google typed-safe packages (detected from the catalog's transport `package`,
+  never a hardcoded model list) the read result instead carries a plain-text note while the
+  bytes go into an in-memory stash; the `http.request` session hook — or the
+  `experimental.ws.send` hook when the model rides the WebSocket transport — splices
+  provider-native content parts into the raw JSON body at the last moment. Tool-read audio
+  (`input_audio`) goes in a user message after the entire tool-result group; the original
+  audio tool result stays unchanged. Video stays inline on Chat bodies (`video_url`); on
+  Responses bodies it is delivered as an `input_video` part in a synthetic user item. The
+  extra user message exists only in the outbound request, not in saved history. Injection
+  only fires for modalities the dispatching model declares.
   **The stash is session-scoped**: every note embeds a random
   128-bit attachment ID minted at read time, every stash entry is owned by the session that
   read it, and lookups verify that ownership — so a request from one session can never
   receive media cached by another, even if the exact note text appears in its messages.
   Entries are dropped when their session is deleted and are inherited only by forks of that
   session.
+- **External-directory reads fall through to the plugin path.** Since v2.5.x the native read
+  ingests audio/video itself and succeeds on external files; returning that typed result
+  directly would bypass stash/injection and be stripped at dispatch. After the native call
+  performs the external-directory approval, an audio/video media success therefore falls
+  through so the bytes are delivered by the plugin path above.
 - The Read tool **description** is rewritten per dispatch via session hooks, so a capable
   model learns *when* to reach for `read` on media — and an incapable one never sees a claim
   it can't fulfill. Media-capable models also get one **system-prompt line** saying the read
@@ -92,7 +118,7 @@ Local copy instead?
 {
   "plugins": [
     {
-      "package": "oc-media@latest",
+      "package": "/absolute/path/to/opencode-oc-media",
       "options": {
         "maxBytes": 20971520,     // largest media file attached inline (default 20 MiB —
                                   // OpenCode's own media limit / Gemini inline budget)
@@ -101,14 +127,27 @@ Local copy instead?
         "audio": true,            // master switch per modality
         "video": true,
         "inject": true            // deliver media through the raw request body when the
-                                  // typed layer can't carry it (OpenCode Go, OpenRouter…)
+                                  // typed layer can't carry it (all non-Google routes since
+                                  // OpenCode v2.5.x dispatch stripping; OpenCode Go, OpenRouter…)
       }
     }
   ]
 }
 ```
 
-## Verified live (OpenCode 2.0.26)
+## Verified live
+
+- **Current — OpenCode v2.5.1** (against the OpenCode Go gateway): `opencode-go/muse-ember-1.1-free`
+  read a 6-second MP4 with frames and embedded narration perceived (Responses over WebSocket),
+  from both external and internal paths; `opencode-go/muse-spark-1.3-contributor` read the MP4
+  and correctly transcribed the MP3 narration (minor errors only where the clip starts
+  mid-sentence); `opencode-go/mimo-v2.6-flash` read the MP4 frames and on-screen text over
+  Chat/HTTP (its audio track was not obtained, so narration came from the burned-in subtitles);
+  `opencode-go/qwen3.8-flash` (Messages route) is **not supported by the gateway** — five
+  spliced shapes probed live were all dropped, rejected, or unperceived, so the plugin
+  intentionally leaves the placeholder note there (see [ADAPTATION.md](ADAPTATION.md)).
+
+Earlier verification (OpenCode 2.0.26 / 2.4.3):
 
 - **Fail-closed on incapable models**: `read` on `demo.wav` in a session running claude-haiku
   produces the model-facing rejection naming the actual running model and the mime type.
@@ -149,12 +188,16 @@ Known limitations (inherent to inline attachment, no transcoding involved):
   chat-shaped transports (detected from the catalog's transport `package`) and for any route
   with a learned refusal, the read result carries a note and the media is spliced into the raw
   request body at the `http.request` hook (`input_audio` / `video_url`), which the OpenCode Go
-  gateway forwards — verified live. When a refusal is learned anyway (first attempt on an
+  gateway forwards — verified live. Since v2.5.x, core dispatch additionally strips typed
+  media parts on every api except `generate-content`/`interactions`, and Responses models on
+  OpenCode Go ride the WebSocket transport whose frames never pass through `http.request`;
+  delivery therefore also splices Responses bodies at the `experimental.ws.send` hook (see
+  [ADAPTATION.md](ADAPTATION.md)). When a refusal is learned anyway (first attempt on an
   unknown route), the retry is vetoed, the un-deliverable typed media is stripped from
   subsequent *outgoing* requests so the session keeps working, and later reads deliver via
   injection. Set `"inject": false` to fall back to conservative upfront refusals instead.
   Routes whose protocol carries media natively (e.g. a native Google provider) keep the typed
-  path. Point gap-fix feedback to [issues](https://github.com/wodnerpie/oc-media/issues).
+  path. Point gap-fix feedback to [issues](https://github.com/hhhhhhh520/opencode-oc-media/issues).
 - Very old OpenCode builds (pre-V2 plugin API) aren't supported; the plugin disables itself
   with a warning if it can't find the native `read` tool.
 
@@ -170,18 +213,23 @@ bun run typecheck # tsc --noEmit
 
 ```jsonc
 // <test-dir>/opencode.jsonc
-{ "plugins": ["E:/path/to/oc-media"] }
+{ "plugins": ["/path/to/opencode-oc-media"] }
 ```
 
 Then `opencode run` in that directory. Two caveats learned the hard way:
 
-- **Restart the background service after plugin-code edits** (`opencode service restart`).
-  The service compiles local plugin sources once per location; edits to already-compiled
-  modules don't take effect until the location is reloaded, and hot reloads can leave fresh
-  sessions with the previously captured tool snapshot. Restart + new session is authoritative.
+- **Plugin sources hot-reload on edit** on current OpenCode (watch for `loading plugin` in
+  the log). If a fresh session still behaves like the old build, restart the background
+  service (`opencode service restart`) and start a new session — that combination is
+  authoritative.
 - The package's root `index.ts` barrel is required: OpenCode's loader resolves local directory
   plugins through root file candidates (`server`, then `index`) and ignores the `package.json`
   `exports` map for directory sources — a plugin directory without a root `index` fails to
   resolve silently.
 
 Architecture notes live in [AGENTS.md](AGENTS.md).
+
+If a new OpenCode release breaks media delivery before this plugin is adapted,
+[ADAPTATION.md](ADAPTATION.md) explains the mechanism and gives a step-by-step
+adaptation playbook — written so you (or your AI) can fix it without waiting
+for maintainers.
