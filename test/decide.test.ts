@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { decide, type DecisionInputs } from "../src/decide.ts"
+import { DEFAULT_CODEX_TIMEOUT_SECONDS } from "../src/codex-video.ts"
 import { DEFAULT_MAX_BYTES, resolveOptions } from "../src/options.ts"
 
 const options = resolveOptions(undefined)
@@ -80,6 +81,8 @@ describe("decide", () => {
       matchAllClaims: true,
       audio: true,
       video: true,
+      codexVideo: undefined,
+      codexTimeoutSeconds: DEFAULT_CODEX_TIMEOUT_SECONDS,
       inject: true,
     })
   })

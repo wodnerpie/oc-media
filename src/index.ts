@@ -3,25 +3,27 @@
  * core tool plugins use so registrations bind through the canonical registry
  * machinery).
  *
- * Makes the native `read` tool able to ingest audio and video files, driven
- * live by each model's real input modalities (the catalog OpenCode derives
- * from models.dev), and rewrites the Read description per dispatch so it
- * only ever claims what the current model can ingest.
- *
- * What stays native: every non-media read — text files, images, PDFs, missing
- * files, directories, unknown binaries, external-directory permission flows —
- * is executed by the original tool via delegation.
+ * Register media tools separately. Native read authorizes local files;
+ * per-dispatch hooks narrow direct inputs to the current model and transport.
  */
-import { Effect, Result, Stream } from "effect"
+import { Effect, Result, Schema, Stream } from "effect"
+import { Tool } from "@opencode/schema/tool"
+import { analyzeVideo, efforts } from "./codex-video.ts"
+import { mediaResultFromBytes, statFile } from "./media-read.ts"
+import { checkSource, directDefinition, download, prepareMedia } from "./direct.ts"
+import { doctor } from "./doctor.ts"
+import { lookup, extension } from "mime-types"
+import { resolveWorkspacePath } from "./paths.ts"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin/effect"
 import { CapabilityCache } from "./capability-cache.ts"
-import { createEffectRead } from "./executor.ts"
-import { describeReadTool, mediaGuidanceFor, MEDIA_GUIDANCE_MARK } from "./describe.ts"
+import { stashedResult } from "./executor.ts"
+import { describeReadTool, MEDIA_GUIDANCE_MARK } from "./describe.ts"
 import { injectMediaIntoChatBody, isChatShapedPackage, MediaStash } from "./injection.ts"
 import { resolveOptions } from "./options.ts"
+import { injectResponses, RESPONSES_PACKAGE } from "./responses.ts"
 import { TransportRefusals, sanitizeRefusedMedia } from "./transport-refusals.ts"
-import { type MediaCapabilities, type MediaModality, type ModelInfoLike, type ModelRefLike } from "./capabilities.ts"
+import { type MediaModality, type ModelInfoLike, type ModelRefLike } from "./capabilities.ts"
 
 const MAX_TRACKED_SESSIONS = 512
 const HOOK_KINDS = ["context", "generate", "compaction"] as const
@@ -34,7 +36,6 @@ export default Plugin.define({
     Effect.gen(function* () {
       const options = resolveOptions(ctx.options)
       const directory = ctx.location.directory
-      const worktree = path.resolve(ctx.location.project.directory)
 
       // ---- Learned transport refusals --------------------------------------
       // Persisted so a restart doesn't have to re-learn (and re-poison) on the
@@ -60,98 +61,152 @@ export default Plugin.define({
         sessionModels.set(sessionID, ref)
       }
 
-      // Fallback for sessions whose hooks have not run yet: session info,
-      // then OpenCode's workspace default model as the least-wrong guess.
-      const sessionModel = (sessionID: string): Effect.Effect<ModelRefLike | undefined, unknown> =>
-        Effect.gen(function* () {
-          const tracked = sessionModels.get(sessionID)
-          if (tracked) return tracked
-          const sessionOutcome = yield* Effect.result(ctx.session.get({ sessionID: sessionID as never }))
-          if (Result.isSuccess(sessionOutcome)) {
-            const model = sessionOutcome.success.model
-            if (model) {
-              sessionModels.set(sessionID, model)
-              return model
-            }
-          }
-          const defaultOutcome = yield* Effect.result(ctx.model.default().pipe(Effect.map((view) => view.data)))
-          if (Result.isSuccess(defaultOutcome)) {
-            const fallback = defaultOutcome.success
-            if (fallback) return fallback as unknown as ModelRefLike
-          }
-          return undefined
-        })
-
       const capabilities = new CapabilityCache(
         Effect.suspend(() =>
           ctx.model.list().pipe(Effect.map((listing) => listing.data as readonly ModelInfoLike[])),
         ),
+        60_000,
       )
       // Media bytes captured for raw-body delivery, keyed by the session-bound
       // hash of the note text that stands in for them in the conversation
       // (see injection.ts): entries belong to the reading session only.
       const mediaStash = new MediaStash()
-      const readExecutor = createEffectRead({
-        options,
-        directory,
-        worktree,
-        capabilities,
-        sessionModel,
-        transportRefused: (ref, modality) => refusals.isRefused(ref, modality),
-        stash: mediaStash,
-        injectDelivery: (ref, modality) =>
-          Effect.gen(function* () {
-            if (!options.inject) return false
-            // A learned refusal means the typed layer provably cannot carry
-            // this modality on this route; injection is then the only path.
-            if (refusals.isRefused(ref, modality)) return true
-            // Chat-shaped routes refuse audio/video media parts by design, so
-            // deliver through the raw body from the first read instead of
-            // poisoning one attempt to learn what the catalog already says.
-            const pkg = yield* capabilities.packageForEffect(ref)
-            return isChatShapedPackage(pkg)
-          }),
+      const route = (ref: ModelRefLike | undefined) => Effect.gen(function* () {
+        const caps = yield* capabilities.forEffect(ref)
+        const pkg = yield* capabilities.packageForEffect(ref)
+        let method: string | undefined
+        if (ref?.providerID === "openai" && (caps.audio || caps.video)) {
+          const connection = yield* ctx.integration.connection.active("openai")
+          if (connection) {
+            const credential = yield* Effect.result(ctx.integration.connection.resolve(connection))
+            if (Result.isSuccess(credential) && credential.success?.type === "oauth") method = credential.success.methodID
+          }
+        }
+        const responses = pkg === RESPONSES_PACKAGE
+        const raw = responses || isChatShapedPackage(pkg)
+        const available = (kind: MediaModality) => !!ref && caps.known && caps[kind] === true && options[kind] &&
+          method !== "chatgpt-token-sharing" && (options.inject || !(raw || refusals.isRefused(ref, kind)))
+        return {
+          ...caps, audio: available("audio"), video: !responses && available("video"), pkg, method,
+          inject: (kind: MediaModality) => options.inject && (raw || !!ref && refusals.isRefused(ref, kind)),
+          catalog: `audio=${caps.audio}, video=${caps.video}`,
+        }
       })
 
-      // ---- Tool wrapping ----------------------------------------------------
-      // The tool registry rebuilds from scratch on every tool-list change
-      // (MCP servers connecting, skills loading, …), replaying every
-      // transform against a fresh candidate. The wrapper must therefore be
-      // reinstalled on every replay — a "captured once" guard would silently
-      // lose the wrapper after the first rebuild and let sessions fall back
-      // to the native executor. Idempotence inside a single replay is kept
-      // via a sentinel on our own wrapped executor.
-      //
-      // Note: the transform callback may defer until the activation batch
-      // ends (i.e. until plugin setup returns), so nothing downstream may
-      // gate on the callback having run — it always runs before the first
-      // session dispatch.
-      const wrappedMarker = Symbol("oc-media.wrapped")
+      // Re-register against the current native reader on every registry replay.
+      const failure = (error: unknown) => new Tool.Error({ message: error instanceof Error ? error.message : String(error) })
       let baseDescription: string | undefined
 
       yield* ctx.tool
         .transform((editor) => {
           const current = editor.get("read")
-          if (current === undefined) return
-          const execute = current.execute as unknown as { [wrappedMarker]?: true }
-          if (execute !== null && typeof execute === "object" && execute[wrappedMarker]) return
+          if (!editor.get("oc_media_doctor")) editor.add({
+            name: "oc_media_doctor",
+            description: "Check oc-media configuration, direct inputs, Codex login, quota, Astra, video tools and FFmpeg without inference.",
+            input: Schema.Struct({}),
+            options: { codemode: false },
+            execute: (_, context) => Effect.gen(function* () {
+              const ref = sessionModels.get(context.sessionID)
+              const info = yield* route(ref)
+              const details = [
+                `Native read: ${current ? "available" : "missing"}; session hook: ${ref ? "active" : "unconfirmed"}`,
+                `Model: ${ref ? `${ref.providerID}/${ref.id}` : "unknown"}; catalog: ${info.catalog}`,
+                `Transport: ${info.pkg ?? "unknown"} ${info.method ?? ""}`,
+                `read_media: ${directDefinition(info)?.description ?? "hidden"}; analyze_video: ${options.video && options.codexVideo ? `${options.codexVideo} (${options.codexTimeoutSeconds}s timeout)` : "disabled (set codexVideo to low to enable)"}`,
+              ]
+              return { content: yield* Effect.tryPromise({ try: signal => doctor(ctx.app.version, ctx.options, details, signal), catch: failure }) }
+            }),
+          })
+          if (!current) return
           baseDescription ??= current.description
           const native = current.execute
-          editor.update("read", (tool) => {
-            const wrapped = (input: unknown, context: unknown) =>
-              readExecutor(input, context as { readonly sessionID: string }, native as never)
-            ;(wrapped as unknown as { [wrappedMarker]: true })[wrappedMarker] = true
-            tool.execute = wrapped as unknown as typeof tool.execute
+          if (!editor.get("read_media")) editor.add({
+            name: "read_media",
+            description: "Read a supported media file.",
+            input: Schema.Struct({ path: Schema.String, start: Schema.optional(Schema.Number), end: Schema.optional(Schema.Number) }),
+            options: { codemode: false },
+            execute: (source, context) => Effect.gen(function* () {
+              const info = yield* route(sessionModels.get(context.sessionID))
+              const remote = /^https?:\/\//i.test(source.path)
+              const file = resolveWorkspacePath(source.path, directory)
+              const type = remote ? undefined : lookup(path.extname(file)) || "unknown"
+              yield* Effect.try({ try: () => checkSource(source, info, type), catch: failure })
+              const limit = options.maxBytes
+              let input
+              if (remote) {
+                input = yield* Effect.tryPromise({
+                  try: signal => download(source, info, source.start === undefined ? limit : Math.max(limit, 128 * 1024 ** 2), signal),
+                  catch: failure,
+                })
+              } else {
+                const stat = yield* Effect.promise(() => statFile(file))
+                if (stat.exists && (stat.sizeBytes === 0 || stat.sizeBytes > limit && source.start === undefined)) {
+                  return yield* Effect.fail(failure(`Media size ${stat.sizeBytes} bytes must be between 1 and ${limit}.`))
+                }
+                const result = yield* native({ path: source.path }, context)
+                const part = Array.isArray(result.content) && result.content.find(p => p.type === "file")
+                if (!part || !/^data:(audio|video)\/[^;,]+;base64,/.test(part.uri)) {
+                  return yield* Effect.fail(failure("Native read returned no media. Check the format and OpenCode's file size limit."))
+                }
+                input = { bytes: Buffer.from(part.uri.slice(part.uri.indexOf(",") + 1), "base64"), mime: String(part.mime) }
+              }
+              yield* Effect.try({ try: () => checkSource(source, info, input.mime), catch: failure })
+              const inject = info.inject(input.mime.startsWith("audio/") ? "audio" : "video")
+              const prepared = yield* Effect.tryPromise({
+                try: signal => prepareMedia(input.bytes, input.mime, source, inject, limit, signal), catch: failure,
+              })
+              const name = remote || source.start !== undefined ? `media.${extension(prepared.mime) || "bin"}` : path.basename(file)
+              const media = mediaResultFromBytes(prepared.bytes, remote ? name : file, name, prepared.mime)
+              if (!inject) return { content: media.content }
+              const { content, metadata } = stashedResult(media, name, context.sessionID, mediaStash)
+              return { content, metadata }
+            }),
           })
+          const defaultEffort = options.codexVideo
+          if (options.video && defaultEffort && !editor.get("analyze_video")) {
+            editor.add({
+              name: "analyze_video",
+              description: `Ask a separate Codex Astra agent to inspect a local MP4 or WebM. Specify questions, time ranges and output format in instructions. Reasoning defaults to ${defaultEffort}. Set verbose for a timed tool trace.`,
+              input: Schema.Struct({
+                path: Schema.String,
+                instructions: Schema.String,
+                verbose: Schema.optional(Schema.Boolean),
+                reasoning: Schema.optional(Schema.Literals(efforts)),
+              }),
+              options: { codemode: false },
+              execute: ({ path: file, instructions: prompt, reasoning, verbose }, context) => Effect.gen(function* () {
+                if (!/\.(mp4|webm)$/i.test(file) || !prompt.trim()) {
+                  return yield* Effect.fail(new Tool.Error({ message: "Provide an MP4 or WebM path and a nonempty analysis prompt." }))
+                }
+                const info = yield* Effect.promise(() => statFile(resolveWorkspacePath(file, directory)))
+                if (info.exists && (info.sizeBytes === 0 || info.sizeBytes > options.maxBytes)) {
+                  return yield* Effect.fail(new Tool.Error({ message: `Video size ${info.sizeBytes} bytes must be between 1 and ${options.maxBytes}.` }))
+                }
+                // Native read owns permission checks. Only pass its approved snapshot to Codex.
+                const result = yield* native({ path: file }, context)
+                const part = Array.isArray(result.content) && result.content.find(p => p.type === "file")
+                const extension = /\.mp4$/i.test(file) ? "mp4" : "webm"
+                const prefix = `data:video/${extension};base64,`
+                if (!part || !part.uri.startsWith(prefix)) {
+                  return yield* Effect.fail(new Tool.Error({ message: "Native read did not return the requested video." }))
+                }
+                const bytes = Buffer.from(part.uri.slice(prefix.length), "base64")
+                if (!bytes.length || bytes.length > options.maxBytes) {
+                  return yield* Effect.fail(new Tool.Error({ message: `Video size ${bytes.length} bytes must be between 1 and ${options.maxBytes}.` }))
+                }
+                const effort = reasoning ?? defaultEffort
+                const content = yield* Effect.tryPromise({
+                  try: signal => analyzeVideo(bytes, extension, prompt, effort, signal, verbose, options.codexTimeoutSeconds),
+                  catch: error => new Tool.Error({ message: error instanceof Error ? error.message : "Codex analysis failed." }),
+                })
+                return { content, metadata: { reasoning: effort } }
+              }),
+            })
+          }
         })
         .pipe(Effect.ignore({ message: "[oc-media] tool transform failed" }))
 
       // ---- Per-dispatch description --------------------------------------
-      // Registered unconditionally: the description rewrite is independent of
-      // the executor swap, and its base text is captured lazily from the
-      // first read definition the hook sees (always pristine, because this
-      // hook is the only writer of that description).
-      //
       // The hook also performs two transport-reality corrections that the
       // catalog cannot express:
       // 1. outgoing history sanitization — media the model's transport has
@@ -170,29 +225,19 @@ export default Plugin.define({
                 trackSession(event.sessionID, ref)
               }
               sanitizeRefusedMedia(event.messages, ref, refusals)
-              const caps = yield* capabilities.forEffect(ref)
-
-              // Media guidance in the system prompt for capable models: the
-              // tool description alone is easy to skip at planning time —
-              // agents otherwise jump straight to frame extraction.
-              const guidance = mediaGuidanceFor(caps, options)
-              if (guidance !== undefined) appendSystemGuidance(event.system, guidance)
-
+              const caps = yield* route(ref)
+              if (event.tools?.read_media) {
+                const definition = directDefinition(caps)
+                if (!definition) delete event.tools.read_media
+                else {
+                  Object.assign(event.tools.read_media, definition)
+                  appendSystemGuidance(event.system, `${MEDIA_GUIDANCE_MARK} use read_media. ${definition.description}`)
+                }
+              }
               const read = event.tools?.read
               if (!read || typeof read.description !== "string") return
               baseDescription ??= read.description
-              // With raw-body delivery available, a learned refusal no longer
-              // means "cannot deliver" — the media still reaches the model —
-              // so the description keeps its claims. Without it, a refused
-              // modality is not claimed, regardless of models.dev.
-              const effective: MediaCapabilities = options.inject
-                ? caps
-                : {
-                    ...caps,
-                    audio: caps.audio === null ? null : caps.audio && !refusals.isRefused(ref, "audio"),
-                    video: caps.video === null ? null : caps.video && !refusals.isRefused(ref, "video"),
-                  }
-              read.description = describeReadTool(baseDescription, effective, options)
+              read.description = describeReadTool(baseDescription, { ...caps, audio: false, video: false }, options)
             }),
           )
           .pipe(Effect.ignore({ message: "[oc-media] hook registration failed" }))
@@ -217,10 +262,11 @@ export default Plugin.define({
             if (!contentType.toLowerCase().includes("json")) return
             if (mediaStash.size() === 0) return
 
-            const caps = yield* capabilities.forEffect(event.model)
+            const caps = yield* route(event.model)
             const allowed = new Set<MediaModality>()
             if (caps.audio === true) allowed.add("audio")
-            if (caps.video === true) allowed.add("video")
+            const pkg = caps.pkg
+            if (caps.video) allowed.add("video")
             if (allowed.size === 0) return
 
             const bodyOutcome = yield* Effect.result(
@@ -229,13 +275,9 @@ export default Plugin.define({
             if (Result.isFailure(bodyOutcome)) return
             const body = bodyOutcome.success
             if (body === null || typeof body !== "object") return
-            const injected = injectMediaIntoChatBody(
-              body as { messages?: unknown },
-              mediaStash,
-              String(event.sessionID),
-              allowed,
-              MAX_INJECTED_PARTS,
-            )
+            const injected = pkg === RESPONSES_PACKAGE
+              ? injectResponses(body, mediaStash, String(event.sessionID), MAX_INJECTED_PARTS)
+              : injectMediaIntoChatBody(body, mediaStash, String(event.sessionID), allowed, MAX_INJECTED_PARTS)
             if (injected === 0) return
 
             const headers = new Headers(request.headers)
@@ -244,6 +286,17 @@ export default Plugin.define({
           }),
         )
         .pipe(Effect.ignore({ message: "[oc-media] http.request hook registration failed" }))
+
+      yield* ctx.session.hook("experimental.ws.send", event => Effect.gen(function* () {
+        if (!mediaStash.size()) return
+        const caps = yield* route(event.model)
+        if (!caps.audio || caps.pkg !== RESPONSES_PACKAGE) return
+        let body
+        try { body = JSON.parse(event.frame) } catch { return }
+        if (body?.type !== "response.create") return
+        const changed = injectResponses(body, mediaStash, event.sessionID, MAX_INJECTED_PARTS)
+        if (changed) event.frame = JSON.stringify(body)
+      }))
 
       // ---- Session stash lifetime ------------------------------------------
       // Entries are owned by the session that read them (injection.ts); this
@@ -294,11 +347,6 @@ export default Plugin.define({
         )
         .pipe(Effect.ignore({ message: "[oc-media] retry hook registration failed" }))
 
-      if (baseDescription === undefined) {
-        yield* Effect.logWarning(
-          "[oc-media] the native 'read' tool was not found in this OpenCode's tool registry yet; the wrapper will install on the next registry replay",
-        ).pipe(Effect.ignore)
-      }
     }),
 })
 

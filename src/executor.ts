@@ -133,10 +133,17 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
       // external-directory approval, which the native read performs. Call it
       // first: an approval ends in the native binary gate, where we take
       // over; a denial propagates its error unchanged.
+      let approved: MediaResult | undefined
       if (!isInternal(absolute)) {
         const outcome = yield* Effect.result(native(input, context))
-        if (Result.isSuccess(outcome)) return outcome.success
-        if (!isNativeBinaryFileFailure(outcome.failure)) return yield* Effect.fail(outcome.failure)
+        if (Result.isSuccess(outcome)) {
+          // Newer native readers can return the approved media directly. Use
+          // those bytes rather than reopening the path after permission.
+          const file = (outcome.success as MediaResult)?.content?.[1]
+          const prefix = `data:${mime};base64,`
+          if (!inject || file?.type !== "file" || !file.uri.startsWith(prefix)) return outcome.success
+          approved = mediaResultFromBytes(Buffer.from(file.uri.slice(prefix.length), "base64"), absolute, raw, mime)
+        } else if (!isNativeBinaryFileFailure(outcome.failure)) return yield* Effect.fail(outcome.failure)
       }
 
       let media: MediaResult
@@ -151,34 +158,37 @@ export function createEffectRead(deps: EffectExecutorDeps): EffectWrappedRead {
         }
         media = mediaResultFromBytes(remuxed.bytes, absolute, raw, "video/mp4")
       } else {
-        media = yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime))
+        media = approved ?? (yield* Effect.tryPromise(() => readMediaFile(absolute, raw, mime)))
       }
       if (!inject) return media
 
+      return stashedResult(media, raw, context.sessionID, deps.stash as MediaStash)
+    })
+  }
+}
+
+export function stashedResult(media: MediaResult, raw: string, sessionId: string, stash: MediaStash) {
       // Raw-body delivery: the tool result carries a plain-text note (which
       // lowers cleanly on every route) and the bytes go into the stash; the
       // `http.request` hook splices the provider-native media part into the
       // outgoing body where the note appears. The entry is owned by this
       // session and carries a fresh random attachment token, so the note text
       // is both unguessable and unretrievable from any other session.
-      const stash = deps.stash as MediaStash
       const delivered = media.output.mime
       const entry: StashedMedia = {
         mime: delivered,
         name: raw,
         sizeBytes: media.sizeBytes,
         base64: media.output.content,
-        sessionId: context.sessionID,
+        sessionId,
         token: newAttachmentToken(),
       }
       const key = stash.put(entry)
       return {
-        output: media.output,
+        output: { type: "media", uri: media.output.uri, mime: delivered, name: media.output.name },
         content: [{ type: "text" as const, text: noteTextFor(entry) }],
         metadata: { truncated: false as const, "oc-media": { key, mime: delivered, name: raw, sizeBytes: media.sizeBytes } },
       }
-    })
-  }
 }
 
 function mediaModality(mime: string): MediaModality | null {

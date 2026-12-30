@@ -14,6 +14,8 @@
  * budget, so a media read alone never produces an unusable request payload.
  */
 
+import { DEFAULT_CODEX_TIMEOUT_SECONDS, videoEffort, type Effort } from "./codex-video.ts"
+
 export const DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 
 export interface Options {
@@ -33,6 +35,10 @@ export interface Options {
   readonly audio: boolean
   /** Master switch: may the plugin handle video reads at all? */
   readonly video: boolean
+  /** Opt-in unattended Codex analysis; the value is its default effort. */
+  readonly codexVideo?: Effort
+  /** Wall-clock limit for one Codex analysis turn, in seconds. */
+  readonly codexTimeoutSeconds: number
   /**
    * Deliver audio/video through the raw request body (provider-native content
    * parts spliced in at the `http.request` hook) whenever the typed message
@@ -59,6 +65,8 @@ export function resolveOptions(raw: unknown): Options {
     matchAllClaims: bool(input.matchAllClaims, true),
     audio: bool(input.audio, true),
     video: bool(input.video, true),
+    codexVideo: videoEffort(input.codexVideo),
+    codexTimeoutSeconds: num(input.codexTimeoutSeconds, DEFAULT_CODEX_TIMEOUT_SECONDS),
     inject: bool(input.inject, true),
   }
 }

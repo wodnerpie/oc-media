@@ -74,6 +74,8 @@ export async function remuxToMp4(absolute: string): Promise<RemuxResult> {
         "-y",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-i",
         absolute,
         "-map",
